@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createEventStore } from "@/lib/event-store";
 import { hydrateBuyerEmail } from "@/lib/hydrate-buyer";
 import { hydrateRefundPurchase } from "@/lib/hydrate-refund";
+import { reportStripePurchaseToMeta } from "@/lib/meta-capi";
 import { processStripeEvent } from "@/lib/process-event";
 import { constructStripeEvent } from "@/lib/stripe-client";
 import type { IncomingStripeEvent } from "@/lib/stripe-events";
@@ -31,6 +32,13 @@ export async function POST(request: Request) {
       fetchImpl: fetch,
       store: createEventStore(),
     });
+    if (!result.duplicate) {
+      try {
+        await reportStripePurchaseToMeta(event, { env: process.env, fetchImpl: fetch });
+      } catch (error) {
+        console.warn("meta capi purchase failed", error instanceof Error ? error.name : "error");
+      }
+    }
     return NextResponse.json({ received: true, duplicate: result.duplicate, action: result.action });
   } catch (error) {
     console.error("stripe webhook failed", error instanceof Error ? error.message : error);
