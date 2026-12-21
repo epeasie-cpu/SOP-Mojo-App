@@ -3,6 +3,7 @@ import { headers } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { Suspense } from "react";
 import { CheckoutExperience } from "@/components/CheckoutExperience";
+import { MetaInitiateCheckoutTracker } from "@/components/MetaInitiateCheckoutTracker";
 import { createCatalogStore } from "@/lib/catalog-store";
 import type { CatalogSnapshot, Product } from "@/lib/catalog";
 import { allowedReturnOrigin } from "@/lib/links";
@@ -10,6 +11,7 @@ import { BLUEPRINT_PATH } from "@/lib/blueprint-page";
 import { FOUNDER_TRAP_PATH } from "@/lib/founder-trap-page";
 import { deliveryIsBlocked, FREE_AUP_PATH, isDashboardSlug, isFreeAupSlug, isFreeFounderTrapSlug, NOT_AVAILABLE_YET, productForCheckout } from "@/lib/library";
 import { findProduct, openCheckoutSession } from "@/lib/open-checkout";
+import { initiateCheckoutEventFromProduct } from "@/lib/meta-pixel";
 import { quoteProduct } from "@/lib/pricing";
 import { checkoutMetadata } from "@/lib/seo";
 import { stripeCredentials } from "@/lib/stripe-mode";
@@ -125,6 +127,14 @@ export default async function CheckoutPage({
   if (!product || !product.active) notFound();
   if (await deliveryIsBlocked(product)) return <NotAvailable title={product.title} embed={embed} />;
   const creds = stripeCredentials(process.env, snapshot.settings.stripeMode);
+  const initiateCheckout = initiateCheckoutEventFromProduct({
+    slug: product.id,
+    stripeMode: snapshot.settings.stripeMode,
+    amountCents: product.priceCents,
+    currency: product.currency,
+    contentName: product.title,
+  });
+  const tracker = initiateCheckout ? <MetaInitiateCheckoutTracker event={initiateCheckout} /> : null;
   const session = (
     <CheckoutSessionBody
       product={product}
@@ -134,9 +144,17 @@ export default async function CheckoutPage({
       mode={creds.mode}
     />
   );
-  if (!embed) return session;
+  if (!embed) {
+    return (
+      <>
+        {tracker}
+        {session}
+      </>
+    );
+  }
   return (
     <>
+      {tracker}
       <link rel="preconnect" href="https://js.stripe.com" />
       <link rel="preconnect" href="https://api.stripe.com" crossOrigin="" />
       <link rel="preload" href="https://js.stripe.com/clover/stripe.js" as="script" />
