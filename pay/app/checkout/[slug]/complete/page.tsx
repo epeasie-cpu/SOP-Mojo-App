@@ -1,7 +1,9 @@
 import { headers } from "next/headers";
 import Link from "next/link";
 import { ManageSubscription } from "@/components/ManageSubscription";
+import { MetaPurchaseTracker } from "@/components/MetaPurchaseTracker";
 import { ShareProduct } from "@/components/ShareProduct";
+import { purchaseEventFromCheckout } from "@/lib/meta-pixel";
 import { createCatalogStore } from "@/lib/catalog-store";
 import { checkoutPath } from "@/lib/links";
 import { checkoutMetadata } from "@/lib/seo";
@@ -54,6 +56,9 @@ export default async function CompletePage({
   let buyerEmail: string | null = null;
   let accessUrl: string | null = null;
   let downloadToken = "";
+  let livemode = false;
+  let amountTotalCents: number | null = null;
+  let currency: string | null = null;
   if (sessionId) {
     const creds = stripeCredentials(process.env, snapshot.settings.stripeMode);
     if (creds.secretKey) {
@@ -61,6 +66,9 @@ export default async function CompletePage({
         const session = await stripeClient(creds.secretKey).checkout.sessions.retrieve(sessionId);
         status = session.status ?? "open";
         paymentStatus = session.payment_status ?? "";
+        livemode = session.livemode === true;
+        amountTotalCents = typeof session.amount_total === "number" ? session.amount_total : null;
+        currency = typeof session.currency === "string" ? session.currency : null;
         buyerEmail = normalizeEmail(session.customer_details?.email) || normalizeEmail(session.customer_email);
         const stored = accessFromMetadata(session.metadata);
         accessUrl = stored === "missing" || stored === "pending" ? null : stored;
@@ -92,6 +100,16 @@ export default async function CompletePage({
   }
   const delivery = paid ? paidDeliveryView(product, accessUrl) : null;
   const title = product?.title ?? "";
+  const purchase = purchaseEventFromCheckout({
+    sessionId,
+    status,
+    paymentStatus,
+    livemode,
+    stripeMode: snapshot.settings.stripeMode,
+    amountTotalCents,
+    currency,
+    contentName: title || productId,
+  });
   const headerList = await headers();
   const origin = requestOrigin(headerList.get("x-forwarded-host") ?? headerList.get("host"), headerList.get("x-forwarded-proto"));
   const shareUrl = `${origin}/p/${encodeURIComponent(productId)}`;
@@ -99,6 +117,7 @@ export default async function CompletePage({
 
   return (
     <div className="mx-auto w-full max-w-lg px-4 py-8 sm:py-12">
+      {purchase ? <MetaPurchaseTracker event={purchase} /> : null}
       <article className="rounded-lg border border-zinc-800 bg-zinc-950 p-5 sm:p-8">
         {paid ? (
           <div
