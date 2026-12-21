@@ -12,15 +12,20 @@ import {
   type CapiPurchaseBody,
 } from "@/lib/meta-capi";
 import {
+  claimInitiateCheckoutEvent,
   claimPurchaseEvent,
   DEFAULT_META_PIXEL_ID,
+  initiateCheckoutEventFromProduct,
   majorCurrencyUnits,
   metaPixelId,
   metaPixelNoscriptSrc,
   metaPixelSnippet,
   purchaseEventFromCheckout,
+  trackInitiateCheckoutWhenReady,
   trackPurchaseWhenReady,
   type CheckoutPurchaseSource,
+  type InitiateCheckoutEvent,
+  type InitiateCheckoutSource,
   type PurchaseClock,
   type PurchaseEvent,
 } from "@/lib/meta-pixel";
@@ -267,6 +272,166 @@ describe("Meta Purchase pixel", () => {
     expect(proxy).not.toMatch(/connect-src|script-src|img-src/);
     expect(existsSync(path.join(process.cwd(), "vercel.json"))).toBe(false);
     expect(existsSync(path.join(process.cwd(), "middleware.ts"))).toBe(false);
+  });
+});
+
+function checkoutSource(overrides: Partial<InitiateCheckoutSource> = {}): InitiateCheckoutSource {
+  return {
+    slug: "builder_pro",
+    stripeMode: "live",
+    amountCents: 3900,
+    currency: "usd",
+    contentName: "Builder Pro",
+    ...overrides,
+  };
+}
+
+function initiateEvent(): InitiateCheckoutEvent {
+  const event = initiateCheckoutEventFromProduct(checkoutSource());
+  if (!event) throw new Error("expected an initiate checkout event");
+  return event;
+}
+
+describe("Meta InitiateCheckout pixel", () => {
+  it("formats value in major units, currency in uppercase, and content_name as the product title", () => {
+    expect(initiateCheckoutEventFromProduct(checkoutSource())).toEqual({
+      value: 39,
+      currency: "USD",
+      content_name: "Builder Pro",
+      dedupeKey: "builder_pro:3900",
+    });
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ amountCents: 1998 }))).toMatchObject({
+      value: 19.98,
+      currency: "USD",
+      content_name: "Builder Pro",
+    });
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ currency: " usd " }))?.currency).toBe("USD");
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ currency: "eur", contentName: "  Offers guide  " }))).toMatchObject({
+      currency: "EUR",
+      content_name: "Offers guide",
+    });
+    expect(initiateCheckoutEventFromProduct(checkoutSource())?.value).not.toBe(3900);
+  });
+
+  it("fires only in live mode", () => {
+    expect(initiateCheckoutEventFromProduct(checkoutSource())).not.toBeNull();
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ stripeMode: "test" }))).toBeNull();
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ slug: "" }))).toBeNull();
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ slug: "Bad Slug" }))).toBeNull();
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ amountCents: null }))).toBeNull();
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ amountCents: -1 }))).toBeNull();
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ amountCents: Number.NaN }))).toBeNull();
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ currency: "US" }))).toBeNull();
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ currency: null }))).toBeNull();
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ contentName: "  " }))).toBeNull();
+    expect(initiateCheckoutEventFromProduct(checkoutSource({ amountCents: 0 }))?.value).toBe(0);
+  });
+
+  it("uses the ref and sessionStorage keyed by slug and price so a remount or refresh does not fire twice", () => {
+    const storage = memoryStore();
+    const claimed = { current: null as string | null };
+    expect(claimInitiateCheckoutEvent("builder_pro:3900", claimed, storage)).toBe(true);
+    expect(claimed.current).toBe("builder_pro:3900");
+    expect(storage.getItem("meta-initiate-checkout:builder_pro:3900")).toBe("1");
+    expect(claimInitiateCheckoutEvent("builder_pro:3900", claimed, storage)).toBe(false);
+
+    const refreshed = { current: null as string | null };
+    expect(claimInitiateCheckoutEvent("builder_pro:3900", refreshed, storage)).toBe(false);
+    expect(refreshed.current).toBe("builder_pro:3900");
+
+    const otherPrice = { current: null as string | null };
+    expect(claimInitiateCheckoutEvent("builder_pro:39000", otherPrice, storage)).toBe(true);
+    const otherSlug = { current: null as string | null };
+    expect(claimInitiateCheckoutEvent("flowchart_plus:1900", otherSlug, storage)).toBe(true);
+    expect(claimInitiateCheckoutEvent("not a key", { current: null }, storage)).toBe(false);
+    expect(claimInitiateCheckoutEvent("builder_pro:", { current: null }, storage)).toBe(false);
+  });
+
+  it("still claims once when sessionStorage throws", () => {
+    const claimed = { current: null as string | null };
+    const storage = {
+      getItem() {
+        throw new Error("denied");
+      },
+      setItem() {
+        throw new Error("denied");
+      },
+    };
+    expect(claimInitiateCheckoutEvent("builder_pro:3900", claimed, storage)).toBe(true);
+    expect(claimInitiateCheckoutEvent("builder_pro:3900", claimed, storage)).toBe(false);
+  });
+
+  it("calls fbq InitiateCheckout without an event id and waits for the pixel stub", () => {
+    const event = initiateEvent();
+    const fbq = vi.fn();
+    const ready = clock();
+    trackInitiateCheckoutWhenReady(event, { fbq }, ready);
+    expect(fbq).toHaveBeenCalledTimes(1);
+    expect(fbq).toHaveBeenCalledWith("track", "InitiateCheckout", {
+      value: 39,
+      currency: "USD",
+      content_name: "Builder Pro",
+    });
+    ready.fire();
+    expect(fbq).toHaveBeenCalledTimes(1);
+
+    const host: { fbq?: typeof fbq } = {};
+    const waiting = clock();
+    const late = vi.fn();
+    trackInitiateCheckoutWhenReady(event, host, waiting);
+    waiting.fire();
+    expect(late).not.toHaveBeenCalled();
+    host.fbq = late;
+    waiting.fire();
+    waiting.fire();
+    expect(late).toHaveBeenCalledTimes(1);
+    expect(late).toHaveBeenCalledWith("track", "InitiateCheckout", {
+      value: 39,
+      currency: "USD",
+      content_name: "Builder Pro",
+    });
+
+    const skipped = vi.fn();
+    trackInitiateCheckoutWhenReady(
+      { ...event, currency: "US" },
+      { fbq: skipped },
+      clock(),
+    );
+    expect(skipped).not.toHaveBeenCalled();
+  });
+
+  it("does not call fbq when checkout is in test mode", () => {
+    const fbq = vi.fn();
+    const event = initiateCheckoutEventFromProduct(checkoutSource({ stripeMode: "test" }));
+    expect(event).toBeNull();
+    if (event) trackInitiateCheckoutWhenReady(event, { fbq }, clock());
+    expect(fbq).not.toHaveBeenCalled();
+  });
+
+  it("mounts the tracker from the checkout page through the live-mode helper", () => {
+    const tracker = readFileSync(path.join(process.cwd(), "components/MetaInitiateCheckoutTracker.tsx"), "utf8");
+    const page = readFileSync(path.join(process.cwd(), "app/checkout/[slug]/page.tsx"), "utf8");
+    const pixel = readFileSync(path.join(process.cwd(), "lib/meta-pixel.ts"), "utf8");
+    expect(tracker).toContain("useRef");
+    expect(tracker).toContain("claimInitiateCheckoutEvent");
+    expect(tracker).toContain("sessionStorage");
+    expect(tracker).toContain("trackInitiateCheckoutWhenReady");
+    expect(page).toContain("initiateCheckoutEventFromProduct");
+    expect(page).toContain("stripeMode: snapshot.settings.stripeMode");
+    expect(page).toContain("amountCents: product.priceCents");
+    expect(page).toContain("currency: product.currency");
+    expect(page).toContain("contentName: product.title");
+    expect(page).toContain("<MetaInitiateCheckoutTracker");
+    expect(page).toContain('mode={creds.mode}');
+    const purchaseAt = pixel.indexOf("export function trackPurchaseWhenReady");
+    const initiateAt = pixel.indexOf("export function trackInitiateCheckoutWhenReady");
+    const readyAt = pixel.indexOf("export function trackWhenFbqReady");
+    expect(readyAt).toBeGreaterThan(0);
+    expect(purchaseAt).toBeGreaterThan(readyAt);
+    expect(initiateAt).toBeGreaterThan(purchaseAt);
+    expect(pixel.slice(purchaseAt, initiateAt)).toContain("trackWhenFbqReady");
+    expect(pixel.slice(initiateAt)).toContain("trackWhenFbqReady");
+    expect(pixel.slice(initiateAt)).toContain('"InitiateCheckout"');
   });
 });
 
